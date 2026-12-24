@@ -228,3 +228,94 @@ export async function createOrder(body) {
 
   return { order: serialize(order), paymentUrl };
 }
+
+/**
+ * Cancel an order — owner-only (matched by buyerEmail) and only while it
+ * is still pending + unpaid. Stock was never reserved at creation, so
+ * nothing is restored here.
+ */
+export async function cancelOrder(id, buyerEmail) {
+  if (!mongoose.isValidObjectId(id)) throw httpError(404, "Order not found.");
+  await connectDb();
+
+  const order = await Order.findById(id).lean();
+  if (!order) throw httpError(404, "Order not found.");
+  if (!isNonEmptyString(buyerEmail) || order.buyerEmail !== String(buyerEmail)) {
+    throw httpError(403, "You are not allowed to cancel this order.");
+  }
+  if (order.status !== "pending" || order.paymentStatus !== "unpaid") {
+    throw httpError(400, "Only unpaid pending orders can be cancelled.");
+  }
+
+  const updated = await Order.findByIdAndUpdate(
+    id,
+    { $set: { status: "cancelled" } },
+    { new: true }
+  ).lean();
+  return { order: serialize(updated) };
+}
+
+/**
+ * Confirm an order after the buyer returned from SSLCommerz.
+ *   - already paid -> idempotent 200 {order}
+ *   - invalid validation -> payments row (FAILED) + order failed -> 400
+ *   - valid but not enough stock left -> payments row (FAILED) +
+ *     order failed -> 400
+ *   - valid -> payments row (VALID), order confirmed + paid, and ONLY NOW
+ *     batch.availableKg is decremented (guarded, atomic).
+ */
+export async function confirmOrder(id, valId) {
+  if (!isNonEmptyString(valId)) {
+    throw httpError(400, "Missing payment validation id.");
+  }
+  if (!mongoose.isValidObjectId(id)) throw httpError(404, "Order not found.");
+  await connectDb();
+
+  const order = await Order.findById(id).lean();
+  if (!order) throw httpError(404, "Order not found.");
+  if (order.paymentStatus === "paid") return serialize(order); // idempotent
+
+  // Verify the transaction with SSLCommerz (502 on gateway problems).
+  let validation;
+  try {
+    validation = await validatePayment(valId.trim());
+  } catch {
+    throw httpError(502, "Could not verify the payment with SSLCommerz.");
+  }
+
+  const paymentRow = {
+    orderId: order._id,
+    batchId: order.batchId,
+    tranId: order.tranId,
+    amount: order.totalAmount,
+    valId: valId.trim(),
+    buyerEmail: order.buyerEmail,
+    operatorEmail: order.operatorEmail,
+    cropName: order.cropName,
+  };
+
+  if (!validation.valid) {
+    await recordPayment({ ...paymentRow, status: "FAILED" });
+    await Order.updateOne({ _id: order._id }, { $set: { status: "failed" } });
+    throw httpError(400, "Payment validation failed.");
+  }
+
+  // Reserve stock atomically — only if enough is still available.
+  const reserved = await Batch.updateOne(
+    { _id: order.batchId, availableKg: { $gte: order.quantityKg } },
+    { $inc: { availableKg: -order.quantityKg } }
+  );
+  if (reserved.modifiedCount !== 1) {
+    await recordPayment({ ...paymentRow, status: "FAILED", cardType: validation.cardType });
+    await Order.updateOne({ _id: order._id }, { $set: { status: "failed" } });
+    throw httpError(400, "Not enough stock left for this order.");
+  }
+
+  await recordPayment({ ...paymentRow, status: "VALID", cardType: validation.cardType });
+  const updated = await Order.findByIdAndUpdate(
+    id,
+    { $set: { status: "confirmed", paymentStatus: "paid", paidAt: new Date() } },
+    { new: true }
+  ).lean();
+  return serialize(updated);
+}

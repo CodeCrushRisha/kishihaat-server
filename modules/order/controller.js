@@ -33,3 +33,13 @@ export async function createOrder(req, res) {
   }
   res.status(201).json(await service.createOrder(body));
 }
+
+// PUT /api/orders/:id/cancel {buyerEmail} -> 200 {order} | 400 | 403 | 404
+export async function cancelOrder(req, res) {
+  res.json(await service.cancelOrder(req.params.id, req.body?.buyerEmail));
+}
+
+// PUT /api/orders/:id/confirm {valId} -> 200 {order} | 400 | 404 | 502
+export async function confirmOrder(req, res) {
+  res.json(await service.confirmOrder(req.params.id, req.body?.valId));
+}

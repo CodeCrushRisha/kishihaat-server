@@ -10,5 +10,7 @@ router.get("/", controller.listOrders);
 router.get("/tran/:tranId", controller.getByTran);
 
 router.post("/", controller.createOrder);
+router.put("/:id/cancel", controller.cancelOrder);
+router.put("/:id/confirm", controller.confirmOrder);
 
 export default router;
