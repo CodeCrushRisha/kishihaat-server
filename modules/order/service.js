@@ -319,3 +319,156 @@ export async function confirmOrder(id, valId) {
   ).lean();
   return serialize(updated);
 }
+
+// ---------------------------------------------------------------------------
+// Stats (MongoDB aggregation pipelines)
+// ---------------------------------------------------------------------------
+
+/**
+ * Buyer stats: {totalOrders, pendingOrders, confirmedOrders, totalSpent,
+ * chart} where chart = amount spent per month over the last 6 months
+ * (paid orders only, zero-filled). Degrades to zeros when the DB is down.
+ */
+export async function getStats(buyerEmail) {
+  try {
+    await connectDb();
+    const match = buyerEmail ? { buyerEmail: String(buyerEmail) } : {};
+
+    const [totals] = await Order.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: null,
+          totalOrders: { $sum: 1 },
+          pendingOrders: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } },
+          confirmedOrders: { $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] } },
+          totalSpent: {
+            $sum: { $cond: [{ $eq: ["$paymentStatus", "paid"] }, "$totalAmount", 0] },
+          },
+        },
+      },
+    ]);
+
+    const monthly = await Order.aggregate([
+      { $match: { ...match, paymentStatus: "paid", createdAt: { $gte: sixMonthsAgo() } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%m", date: "$createdAt" } },
+          spent: { $sum: "$totalAmount" },
+        },
+      },
+    ]);
+    const byMonth = Object.fromEntries(monthly.map((row) => [row._id, row.spent]));
+
+    return {
+      totalOrders: totals?.totalOrders ?? 0,
+      pendingOrders: totals?.pendingOrders ?? 0,
+      confirmedOrders: totals?.confirmedOrders ?? 0,
+      totalSpent: totals?.totalSpent ?? 0,
+      chart: fillMonths(byMonth),
+    };
+  } catch (err) {
+    console.warn("[orders] stats unavailable, returning zeros:", err.message);
+    return {
+      totalOrders: 0,
+      pendingOrders: 0,
+      confirmedOrders: 0,
+      totalSpent: 0,
+      chart: fillMonths({}),
+    };
+  }
+}
+
+/**
+ * Operator stats: {totalOrders, buyers, paidRevenue, chart} where buyers =
+ * distinct buyerEmail count and chart = revenue per batch (top 5, paid),
+ * labels truncated to ~18 chars.
+ */
+export async function getOperatorStats(operatorEmail) {
+  try {
+    await connectDb();
+    const match = operatorEmail ? { operatorEmail: String(operatorEmail) } : {};
+
+    const [totals] = await Order.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: null,
+          totalOrders: { $sum: 1 },
+          buyers: { $addToSet: "$buyerEmail" },
+          paidRevenue: {
+            $sum: { $cond: [{ $eq: ["$paymentStatus", "paid"] }, "$totalAmount", 0] },
+          },
+        },
+      },
+    ]);
+
+    const chart = await Order.aggregate([
+      { $match: { ...match, paymentStatus: "paid" } },
+      {
+        $group: {
+          _id: "$batchId",
+          title: { $first: "$batchTitle" },
+          revenue: { $sum: "$totalAmount" },
+        },
+      },
+      { $sort: { revenue: -1 } },
+      { $limit: 5 },
+      { $project: { _id: 0, title: 1, value: "$revenue" } },
+    ]);
+
+    return {
+      totalOrders: totals?.totalOrders ?? 0,
+      buyers: totals?.buyers?.length ?? 0,
+      paidRevenue: totals?.paidRevenue ?? 0,
+      chart: chart.map((row) => ({ label: truncateTitle(row.title), value: row.value })),
+    };
+  } catch (err) {
+    console.warn("[orders] operator stats unavailable, returning zeros:", err.message);
+    return { totalOrders: 0, buyers: 0, paidRevenue: 0, chart: [] };
+  }
+}
+
+/**
+ * Admin stats: {totalOrders, paidOrders, revenue, chart} where chart =
+ * revenue per month over the last 6 months (paid orders, zero-filled).
+ */
+export async function getAdminStats() {
+  try {
+    await connectDb();
+
+    const [totals] = await Order.aggregate([
+      {
+        $group: {
+          _id: null,
+          totalOrders: { $sum: 1 },
+          paidOrders: { $sum: { $cond: [{ $eq: ["$paymentStatus", "paid"] }, 1, 0] } },
+          revenue: {
+            $sum: { $cond: [{ $eq: ["$paymentStatus", "paid"] }, "$totalAmount", 0] },
+          },
+        },
+      },
+    ]);
+
+    const monthly = await Order.aggregate([
+      { $match: { paymentStatus: "paid", createdAt: { $gte: sixMonthsAgo() } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%m", date: "$createdAt" } },
+          revenue: { $sum: "$totalAmount" },
+        },
+      },
+    ]);
+    const byMonth = Object.fromEntries(monthly.map((row) => [row._id, row.revenue]));
+
+    return {
+      totalOrders: totals?.totalOrders ?? 0,
+      paidOrders: totals?.paidOrders ?? 0,
+      revenue: totals?.revenue ?? 0,
+      chart: fillMonths(byMonth),
+    };
+  } catch (err) {
+    console.warn("[orders] admin stats unavailable, returning zeros:", err.message);
+    return { totalOrders: 0, paidOrders: 0, revenue: 0, chart: fillMonths({}) };
+  }
+}

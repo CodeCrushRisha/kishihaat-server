@@ -43,3 +43,18 @@ export async function cancelOrder(req, res) {
 export async function confirmOrder(req, res) {
   res.json(await service.confirmOrder(req.params.id, req.body?.valId));
 }
+
+// GET /api/orders/stats?buyerEmail=
+export async function stats(req, res) {
+  res.json(await service.getStats(req.query.buyerEmail));
+}
+
+// GET /api/orders/operator-stats?operatorEmail=
+export async function operatorStats(req, res) {
+  res.json(await service.getOperatorStats(req.query.operatorEmail));
+}
+
+// GET /api/orders/admin-stats
+export async function adminStats(req, res) {
+  res.json(await service.getAdminStats());
+}

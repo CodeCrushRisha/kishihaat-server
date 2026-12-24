@@ -8,6 +8,9 @@ const router = Router();
 
 router.get("/", controller.listOrders);
 router.get("/tran/:tranId", controller.getByTran);
+router.get("/stats", controller.stats);
+router.get("/operator-stats", controller.operatorStats);
+router.get("/admin-stats", controller.adminStats);
 
 router.post("/", controller.createOrder);
 router.put("/:id/cancel", controller.cancelOrder);
