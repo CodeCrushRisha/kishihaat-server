@@ -1,34 +1,39 @@
-// Shared MongoDB helper.
-// The client promise is cached so every request reuses one connection.
-// Kept in its own file (instead of index.js) so both index.js and the AI
-// module can use it without circular imports.
-import { MongoClient } from "mongodb";
+// Shared Mongoose connection.
+// The connection is established lazily and cached so every request reuses
+// a single socket pool. Startup never waits on (or crashes because of) the
+// database: index.js calls connectDb().catch(...) and the services call
+// connectDb() before querying so a down database is retried on demand.
+import mongoose from "mongoose";
 
-/** @type {Promise<import("mongodb").MongoClient> | null} */
-let clientPromise = null;
+// Surface post-connect errors instead of crashing on an unhandled
+// "error" event from the connection.
+mongoose.connection.on("error", (err) => {
+  console.error("[db] connection error:", err.message);
+});
+
+/** @type {Promise<typeof mongoose.connection> | null} */
+let connecting = null;
 
 /**
- * Lazily connect to MongoDB and return the database handle.
- * Connection settings are read from the environment on every call so the
- * values from dotenv (loaded first in index.js) are always respected.
- * Throws if the database is unreachable — callers must degrade gracefully.
+ * Lazily connect to MongoDB via Mongoose and return the connection.
+ * The URI is read from the environment on every attempt so the values
+ * from dotenv (loaded first in index.js) are always respected.
+ * Rejects when the database is unreachable — callers degrade gracefully
+ * or surface a 5xx JSON error; the process itself never crashes.
  */
-export async function getDb() {
-  const uri = process.env.MONGODB_URI || "mongodb://localhost:27017";
-  const dbName = process.env.MONGODB_DB || "kishihaat";
+export async function connectDb() {
+  if (mongoose.connection.readyState === 1) return mongoose.connection; // already up
 
-  if (!clientPromise) {
-    const client = new MongoClient(uri, {
-      // Fail fast when the DB is down so endpoints can return empty results.
-      serverSelectionTimeoutMS: 5000,
-    });
-    clientPromise = client.connect().catch((err) => {
-      // Allow the next request to retry a fresh connection.
-      clientPromise = null;
-      throw err;
-    });
+  if (!connecting) {
+    const uri = process.env.MONGODB_URI || "mongodb://localhost:27017";
+    const dbName = process.env.MONGODB_DB || "kishihaat";
+    connecting = mongoose
+      .connect(uri, { dbName, serverSelectionTimeoutMS: 5000 })
+      .then(() => mongoose.connection)
+      .catch((err) => {
+        connecting = null; // allow the next call to retry a fresh connection
+        throw err;
+      });
   }
-
-  const client = await clientPromise;
-  return client.db(dbName);
+  return connecting;
 }

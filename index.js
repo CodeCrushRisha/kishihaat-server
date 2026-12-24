@@ -1,10 +1,15 @@
-// KrishiHaat server entry point (ESM).
-// Loads environment variables first so every other module sees them.
+// KrishiHaat server entry point (ESM) — app wiring only.
+// Loads environment variables first so every other module sees them,
+// then connects middleware, feature routers and the error handler.
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { getDb } from "./db.js"; // shared, cached MongoDB connection
-import aiRouter from "./modules/ai/index.js";
+import { connectDb } from "./db.js";
+import cropRouter from "./modules/crop/route.js";
+import batchRouter from "./modules/batch/route.js";
+import orderRouter from "./modules/order/route.js";
+import paymentRouter from "./modules/payment/route.js";
+import aiRouter from "./modules/ai/route.js";
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -18,47 +23,39 @@ app.get("/", (req, res) => {
   res.send("kishihaat-server is running");
 });
 
-// GET /api/batches — list harvest batches, newest first.
-//   ?status=open  optional status filter
-//   ?limit=50     optional result cap (default 50)
-// Degrades to an empty array when the database is unreachable.
-app.get("/api/batches", async (req, res) => {
-  try {
-    const db = await getDb();
-    const filter = {};
-    if (req.query.status) filter.status = String(req.query.status);
-
-    let limit = parseInt(String(req.query.limit ?? ""), 10);
-    if (!Number.isFinite(limit) || limit <= 0) limit = 50;
-
-    const batches = await db
-      .collection("batches")
-      .find(filter)
-      .sort({ createdAt: -1, _id: -1 }) // newest first
-      .limit(limit)
-      .toArray();
-    res.json(batches);
-  } catch (err) {
-    console.warn("[batches] database unavailable, returning []:", err.message);
-    res.json([]);
-  }
-});
-
-// AI endpoints: Harvest Assistant chatbot + AI batch description writer.
+// Feature routers (each module owns its model/service/controller/route).
+app.use("/api/crops", cropRouter);
+app.use("/api/batches", batchRouter);
+app.use("/api/orders", orderRouter);
+// The payment router serves both path prefixes from the client contract:
+// /api/payment/init|validate|record and the GET /api/payments list.
+app.use("/api/payment", paymentRouter);
+app.use("/api/payments", paymentRouter);
 app.use("/api/ai", aiRouter);
 
-// JSON error handler — keeps every error response in JSON shape
-// (e.g. malformed JSON bodies from express.json()).
+// Unknown routes still answer in the shared JSON error shape.
+app.use((req, res) => {
+  res.status(404).json({ error: "Not found." });
+});
+
+// JSON error handler — every failure is `{ "error": "message" }` with a
+// proper status. Services attach `err.status`; anything else is a 500.
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   const status = err.status || err.statusCode || 500;
+  const safe = status >= 400 && status < 600 ? status : 500;
   console.error("[server] error:", err.message);
-  res.status(status >= 400 && status < 600 ? status : 500).json({
-    error: status === 400 ? "Invalid request." : "Internal server error.",
+  res.status(safe).json({
+    error: safe === 500 ? "Internal server error." : err.message || "Request failed.",
   });
 });
 
-// The server starts even if MongoDB is down — endpoints degrade gracefully.
+// Connect to MongoDB in the background — the server starts (and stays up)
+// even when the database is down; endpoints degrade gracefully instead.
+connectDb()
+  .then(() => console.log("[db] connected"))
+  .catch((err) => console.warn("[db] MongoDB unavailable, starting anyway:", err.message));
+
 app.listen(port, () => {
   console.log(`kishihaat-server is running on port ${port}`);
 });
