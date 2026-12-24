@@ -3,6 +3,7 @@
 // Sandbox by default; set SSLCOMMERZ_IS_SANDBOX=false for production.
 import { connectDb } from "../../db.js";
 import Payment from "./model.js";
+import Order from "../order/model.js";
 
 const SANDBOX_BASE = "https://sandbox.sslcommerz.com";
 const LIVE_BASE = "https://securepay.sslcommerz.com";
@@ -172,4 +173,62 @@ export async function recordPayment({
     cropName,
   });
   return serialize(doc);
+}
+
+/**
+ * Record a terminal FAILED / CANCELLED outcome reported by the client's
+ * payment fail/cancel pages: writes a payments row (amount/order/batch
+ * taken from the order) and marks the order `failed` — paymentStatus
+ * stays `unpaid`.
+ * @returns {Promise<{success: true, order: object}>}
+ */
+export async function recordTerminalOutcome({ tranId, status }) {
+  await connectDb();
+
+  const order = await Order.findOne({ tranId: String(tranId) }).lean();
+  if (!order) throw httpError(404, "Order not found.");
+  if (order.paymentStatus === "paid") {
+    throw httpError(400, "This order is already paid.");
+  }
+
+  await recordPayment({
+    orderId: order._id,
+    batchId: order.batchId,
+    tranId: order.tranId,
+    amount: order.totalAmount,
+    status,
+    buyerEmail: order.buyerEmail,
+    operatorEmail: order.operatorEmail,
+    cropName: order.cropName,
+  });
+
+  const updated = await Order.findByIdAndUpdate(
+    order._id,
+    { $set: { status: "failed" } },
+    { new: true }
+  ).lean();
+  return { success: true, order: serialize(updated) };
+}
+
+/**
+ * List payments, newest first. Optional filters: buyerEmail, operatorEmail,
+ * tranId. Degrades to [] when the database is unreachable.
+ */
+export async function listPayments({ buyerEmail, operatorEmail, tranId, limit } = {}) {
+  try {
+    await connectDb();
+    const filter = {};
+    if (buyerEmail) filter.buyerEmail = String(buyerEmail);
+    if (operatorEmail) filter.operatorEmail = String(operatorEmail);
+    if (tranId) filter.tranId = String(tranId);
+
+    const payments = await Payment.find(filter)
+      .sort({ createdAt: -1, _id: -1 }) // newest first
+      .limit(parseLimit(limit))
+      .lean();
+    return payments.map(serialize);
+  } catch (err) {
+    console.warn("[payments] database unavailable, returning []:", err.message);
+    return [];
+  }
 }

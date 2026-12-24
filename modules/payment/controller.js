@@ -32,3 +32,27 @@ export async function validate(req, res) {
   }
   res.json(await service.validatePayment(valId));
 }
+
+// POST /api/payment/record {tranId, status: "FAILED" | "CANCELLED"}
+//   -> 200 {success: true, order} | 400 | 404
+// Used by the client's payment fail/cancel pages.
+export async function record(req, res) {
+  const tranId = req.body?.tranId;
+  const status = req.body?.status;
+  if (!isNonEmptyString(tranId) || (status !== "FAILED" && status !== "CANCELLED")) {
+    return res.status(400).json({ error: "Invalid request." });
+  }
+  res.json(await service.recordTerminalOutcome({ tranId, status }));
+}
+
+// GET /api/payments?buyerEmail=&operatorEmail=&tranId=&limit=
+export async function listPayments(req, res) {
+  res.json(
+    await service.listPayments({
+      buyerEmail: req.query.buyerEmail,
+      operatorEmail: req.query.operatorEmail,
+      tranId: req.query.tranId,
+      limit: req.query.limit,
+    })
+  );
+}
