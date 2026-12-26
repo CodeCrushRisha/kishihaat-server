@@ -59,3 +59,5 @@ connectDb()
 app.listen(port, () => {
   console.log(`kishihaat-server is running on port ${port}`);
 });
+
+export default app;
